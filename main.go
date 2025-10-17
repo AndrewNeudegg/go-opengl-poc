@@ -932,9 +932,12 @@ func main() {
 	lastX := float64(windowWidth) / 2.0
 	lastY := float64(windowHeight) / 2.0
 	firstMouse := true
- 	cursorCaptured := true
+	cursorCaptured := true
 
 	window.SetCursorPosCallback(func(_ *glfw.Window, xpos, ypos float64) {
+		if !cursorCaptured {
+			return
+		}
 		if firstMouse {
 			lastX = xpos
 			lastY = ypos
