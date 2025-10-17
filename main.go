@@ -136,11 +136,69 @@ void main() {
 	fragColor = texture(uTexture, TexCoord);
 }
 ` + "\x00"
+
+	screenVertexShaderSource = `
+#version 410
+layout (location = 0) in vec2 position;
+layout (location = 1) in vec2 texCoord;
+
+out vec2 vTexCoord;
+
+void main() {
+	vTexCoord = texCoord;
+	gl_Position = vec4(position, 0.0, 1.0);
+}
+` + "\x00"
+
+	screenFragmentShaderSource = `
+#version 410
+in vec2 vTexCoord;
+out vec4 fragColor;
+
+uniform sampler2D uScene;
+uniform float uTime;
+uniform vec2 uResolution;
+
+float vignette(vec2 uv) {
+	float dist = distance(uv, vec2(0.5));
+	return smoothstep(0.9, 0.4, dist * 1.2);
+}
+
+void main() {
+	vec2 uv = vTexCoord;
+	vec2 centered = uv - 0.5;
+	float radius = dot(centered, centered);
+
+	float barrel = 1.0 + 0.15 * radius;
+	vec2 distorted = centered * barrel + 0.5;
+	distorted = clamp(distorted, 0.01, 0.99);
+
+	float scanline = 0.92 + 0.08 * sin((uv.y + uTime * 0.75) * uResolution.y);
+	float shadow = vignette(uv);
+
+	float chroma = 0.0025;
+	vec3 color;
+	color.r = texture(uScene, distorted + vec2(chroma, 0.0)).r;
+	color.g = texture(uScene, distorted).g;
+	color.b = texture(uScene, distorted - vec2(chroma, 0.0)).b;
+
+	color *= scanline * shadow;
+	color += 0.02 * sin(uTime * 120.0 + uv.y * 240.0);
+
+	fragColor = vec4(color, 1.0);
+}
+` + "\x00"
 )
 
 var (
-	framebufferWidth  = windowWidth
-	framebufferHeight = windowHeight
+	framebufferWidth   = windowWidth
+	framebufferHeight  = windowHeight
+	screenQuadVertices = []float32{
+		-1.0, -1.0, 0.0, 0.0,
+		1.0, -1.0, 1.0, 0.0,
+		-1.0, 1.0, 0.0, 1.0,
+		1.0, 1.0, 1.0, 1.0,
+	}
 )
 
 func refreshViewport(window *glfw.Window) {
@@ -222,6 +280,153 @@ func (c *camera) processScroll(yoffset float32) {
 	}
 	if c.fov > maxFOV {
 		c.fov = maxFOV
+	}
+}
+
+type postProcessor struct {
+	fbo               uint32
+	colorTex          uint32
+	rbo               uint32
+	quadVAO           uint32
+	quadVBO           uint32
+	program           uint32
+	width             int
+	height            int
+	timeUniform       int32
+	resolutionUniform int32
+	startTime         time.Time
+}
+
+func newPostProcessor(width, height int) (*postProcessor, error) {
+	program, err := buildProgram(screenVertexShaderSource, screenFragmentShaderSource)
+	if err != nil {
+		return nil, fmt.Errorf("post process program: %w", err)
+	}
+
+	pp := &postProcessor{
+		program:   program,
+		startTime: time.Now(),
+	}
+
+	gl.GenVertexArrays(1, &pp.quadVAO)
+	gl.BindVertexArray(pp.quadVAO)
+
+	gl.GenBuffers(1, &pp.quadVBO)
+	gl.BindBuffer(gl.ARRAY_BUFFER, pp.quadVBO)
+	gl.BufferData(gl.ARRAY_BUFFER, len(screenQuadVertices)*4, gl.Ptr(screenQuadVertices), gl.STATIC_DRAW)
+
+	gl.EnableVertexAttribArray(0)
+	gl.VertexAttribPointer(0, 2, gl.FLOAT, false, 4*4, gl.PtrOffset(0))
+	gl.EnableVertexAttribArray(1)
+	gl.VertexAttribPointer(1, 2, gl.FLOAT, false, 4*4, gl.PtrOffset(2*4))
+
+	gl.GenFramebuffers(1, &pp.fbo)
+	gl.GenTextures(1, &pp.colorTex)
+	gl.GenRenderbuffers(1, &pp.rbo)
+
+	if err := pp.resize(width, height); err != nil {
+		return nil, err
+	}
+
+	gl.BindFramebuffer(gl.FRAMEBUFFER, 0)
+	gl.BindVertexArray(0)
+	gl.BindBuffer(gl.ARRAY_BUFFER, 0)
+
+	gl.UseProgram(pp.program)
+	sceneUniform := gl.GetUniformLocation(pp.program, gl.Str("uScene\x00"))
+	pp.timeUniform = gl.GetUniformLocation(pp.program, gl.Str("uTime\x00"))
+	pp.resolutionUniform = gl.GetUniformLocation(pp.program, gl.Str("uResolution\x00"))
+	if sceneUniform < 0 || pp.timeUniform < 0 || pp.resolutionUniform < 0 {
+		return nil, fmt.Errorf("post process uniform lookup failed")
+	}
+	gl.Uniform1i(sceneUniform, 0)
+
+	return pp, nil
+}
+
+func (pp *postProcessor) resize(width, height int) error {
+	if width <= 0 {
+		width = 1
+	}
+	if height <= 0 {
+		height = 1
+	}
+	pp.width = width
+	pp.height = height
+
+	gl.BindFramebuffer(gl.FRAMEBUFFER, pp.fbo)
+
+	gl.BindTexture(gl.TEXTURE_2D, pp.colorTex)
+	gl.TexImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, int32(width), int32(height), 0, gl.RGBA, gl.UNSIGNED_BYTE, nil)
+	gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+	gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+	gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+	gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+	gl.FramebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, pp.colorTex, 0)
+
+	gl.BindRenderbuffer(gl.RENDERBUFFER, pp.rbo)
+	gl.RenderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, int32(width), int32(height))
+	gl.FramebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, pp.rbo)
+
+	status := gl.CheckFramebufferStatus(gl.FRAMEBUFFER)
+	if status != gl.FRAMEBUFFER_COMPLETE {
+		return fmt.Errorf("framebuffer incomplete: %d", status)
+	}
+
+	gl.BindTexture(gl.TEXTURE_2D, 0)
+	gl.BindRenderbuffer(gl.RENDERBUFFER, 0)
+	gl.BindFramebuffer(gl.FRAMEBUFFER, 0)
+
+	return nil
+}
+
+func (pp *postProcessor) Bind() {
+	gl.BindFramebuffer(gl.FRAMEBUFFER, pp.fbo)
+	gl.Viewport(0, 0, int32(pp.width), int32(pp.height))
+}
+
+func (pp *postProcessor) Unbind(width, height int) {
+	gl.BindFramebuffer(gl.FRAMEBUFFER, 0)
+	gl.Viewport(0, 0, int32(width), int32(height))
+}
+
+func (pp *postProcessor) Render(width, height int) {
+	gl.UseProgram(pp.program)
+	elapsed := float32(time.Since(pp.startTime).Seconds())
+	gl.Uniform1f(pp.timeUniform, elapsed)
+	res := [2]float32{float32(width), float32(height)}
+	gl.Uniform2fv(pp.resolutionUniform, 1, &res[0])
+
+	gl.ActiveTexture(gl.TEXTURE0)
+	gl.BindTexture(gl.TEXTURE_2D, pp.colorTex)
+
+	gl.BindVertexArray(pp.quadVAO)
+	gl.DrawArrays(gl.TRIANGLE_STRIP, 0, 4)
+	gl.BindVertexArray(0)
+}
+
+func (pp *postProcessor) Resize(width, height int) error {
+	return pp.resize(width, height)
+}
+
+func (pp *postProcessor) Destroy() {
+	if pp.program != 0 {
+		gl.DeleteProgram(pp.program)
+	}
+	if pp.quadVBO != 0 {
+		gl.DeleteBuffers(1, &pp.quadVBO)
+	}
+	if pp.quadVAO != 0 {
+		gl.DeleteVertexArrays(1, &pp.quadVAO)
+	}
+	if pp.colorTex != 0 {
+		gl.DeleteTextures(1, &pp.colorTex)
+	}
+	if pp.rbo != 0 {
+		gl.DeleteRenderbuffers(1, &pp.rbo)
+	}
+	if pp.fbo != 0 {
+		gl.DeleteFramebuffers(1, &pp.fbo)
 	}
 }
 
@@ -409,9 +614,6 @@ func main() {
 		log.Fatalf("failed to initialize OpenGL bindings: %v", err)
 	}
 
-	window.SetFramebufferSizeCallback(func(w *glfw.Window, _, _ int) {
-		refreshViewport(w)
-	})
 	refreshViewport(window)
 
 	window.SetInputMode(glfw.CursorMode, glfw.CursorDisabled)
@@ -473,6 +675,19 @@ func main() {
 	gl.UseProgram(program)
 	gl.Uniform3fv(lightDirLocation, 1, &lightDirection[0])
 	gl.Uniform3fv(lightColorLocation, 1, &lightColor[0])
+
+	postFX, err := newPostProcessor(framebufferWidth, framebufferHeight)
+	if err != nil {
+		log.Fatalf("failed to create post processor: %v", err)
+	}
+	defer postFX.Destroy()
+
+	window.SetFramebufferSizeCallback(func(w *glfw.Window, _, _ int) {
+		refreshViewport(w)
+		if err := postFX.Resize(framebufferWidth, framebufferHeight); err != nil {
+			log.Printf("failed to resize post processor: %v", err)
+		}
+	})
 
 	cam := newCamera(mgl32.Vec3{0, 1.5, 3.5}, mgl32.Vec3{0, 1, 0}, -90.0, -20.0)
 	lastX := float64(windowWidth) / 2.0
@@ -587,10 +802,18 @@ func main() {
 			}
 		}
 
+		gl.Enable(gl.DEPTH_TEST)
+		postFX.Bind()
+
 		gl.ClearColor(0.05, 0.05, 0.08, 1.0)
 		gl.Clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
 		gl.BindVertexArray(vao)
 		gl.DrawArrays(gl.TRIANGLES, 0, int32(len(pyramidVertices)/9))
+		gl.BindVertexArray(0)
+
+		postFX.Unbind(framebufferWidth, framebufferHeight)
+		gl.Disable(gl.DEPTH_TEST)
+		postFX.Render(framebufferWidth, framebufferHeight)
 
 		fpsOverlay.Render(framebufferWidth, framebufferHeight)
 
