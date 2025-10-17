@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
 	"log"
 	"math"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-gl/gl/v4.1-core/gl"
@@ -430,6 +435,230 @@ func (pp *postProcessor) Destroy() {
 	}
 }
 
+func parseMTL(path string) (map[string]mgl32.Vec3, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	materials := make(map[string]mgl32.Vec3)
+	current := ""
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "newmtl":
+			if len(fields) >= 2 {
+				current = fields[1]
+			}
+		case "Kd":
+			if len(fields) >= 4 && current != "" {
+				r, err1 := strconv.ParseFloat(fields[1], 32)
+				g, err2 := strconv.ParseFloat(fields[2], 32)
+				b, err3 := strconv.ParseFloat(fields[3], 32)
+				if err1 == nil && err2 == nil && err3 == nil {
+					materials[current] = mgl32.Vec3{float32(r), float32(g), float32(b)}
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return materials, nil
+}
+
+func parseOBJIndex(component string, length int) (int, error) {
+	if component == "" {
+		return -1, nil
+	}
+	value, err := strconv.Atoi(component)
+	if err != nil {
+		return 0, err
+	}
+	var idx int
+	switch {
+	case value > 0:
+		idx = value - 1
+	case value < 0:
+		idx = length + value
+	default:
+		return -1, nil
+	}
+	if idx < 0 || idx >= length {
+		return 0, fmt.Errorf("index %d out of range [0,%d)", idx, length)
+	}
+	return idx, nil
+}
+
+func loadOBJ(path string) ([]float32, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	var positions []mgl32.Vec3
+	var normals []mgl32.Vec3
+	var texcoords []mgl32.Vec2
+	var vertices []float32
+	materialColors := make(map[string]mgl32.Vec3)
+	currentColor := mgl32.Vec3{0.85, 0.85, 0.9}
+	baseDir := filepath.Dir(path)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+
+		switch fields[0] {
+		case "mtllib":
+			for _, mtlName := range fields[1:] {
+				mtlPath := filepath.Join(baseDir, mtlName)
+				if mats, err := parseMTL(mtlPath); err == nil {
+					for k, v := range mats {
+						materialColors[k] = v
+					}
+				} else {
+					log.Printf("failed to load mtl %s: %v", mtlPath, err)
+				}
+			}
+		case "usemtl":
+			if len(fields) >= 2 {
+				if col, ok := materialColors[fields[1]]; ok {
+					currentColor = col
+				}
+			}
+		case "v":
+			if len(fields) < 4 {
+				continue
+			}
+			x, err1 := strconv.ParseFloat(fields[1], 32)
+			y, err2 := strconv.ParseFloat(fields[2], 32)
+			z, err3 := strconv.ParseFloat(fields[3], 32)
+			if err1 != nil || err2 != nil || err3 != nil {
+				continue
+			}
+			positions = append(positions, mgl32.Vec3{float32(x), float32(y), float32(z)})
+		case "vn":
+			if len(fields) < 4 {
+				continue
+			}
+			x, err1 := strconv.ParseFloat(fields[1], 32)
+			y, err2 := strconv.ParseFloat(fields[2], 32)
+			z, err3 := strconv.ParseFloat(fields[3], 32)
+			if err1 != nil || err2 != nil || err3 != nil {
+				continue
+			}
+			normals = append(normals, mgl32.Vec3{float32(x), float32(y), float32(z)})
+		case "vt":
+			if len(fields) < 3 {
+				continue
+			}
+			u, err1 := strconv.ParseFloat(fields[1], 32)
+			v, err2 := strconv.ParseFloat(fields[2], 32)
+			if err1 != nil || err2 != nil {
+				continue
+			}
+			texcoords = append(texcoords, mgl32.Vec2{float32(u), float32(v)})
+		case "f":
+			if len(fields) < 4 {
+				continue
+			}
+			type faceIndex struct{ v, vt, vn int }
+			var face []faceIndex
+			for _, token := range fields[1:] {
+				parts := strings.Split(token, "/")
+				var idx faceIndex
+				if len(parts) > 0 && parts[0] != "" {
+					if posIdx, err := parseOBJIndex(parts[0], len(positions)); err == nil {
+						idx.v = posIdx
+					} else {
+						continue
+					}
+				} else {
+					continue
+				}
+				if len(parts) > 1 && parts[1] != "" {
+					if texIdx, err := parseOBJIndex(parts[1], len(texcoords)); err == nil {
+						idx.vt = texIdx
+					}
+				} else {
+					idx.vt = -1
+				}
+				if len(parts) > 2 && parts[2] != "" {
+					if normIdx, err := parseOBJIndex(parts[2], len(normals)); err == nil {
+						idx.vn = normIdx
+					}
+				} else {
+					idx.vn = -1
+				}
+				face = append(face, idx)
+			}
+
+			if len(face) < 3 {
+				continue
+			}
+
+			for i := 1; i+1 < len(face); i++ {
+				tri := [3]faceIndex{face[0], face[i], face[i+1]}
+				var faceNormal mgl32.Vec3
+				needNormal := false
+				for _, fIdx := range tri {
+					if fIdx.vn < 0 || fIdx.vn >= len(normals) {
+						needNormal = true
+						break
+					}
+				}
+				if needNormal {
+					p0 := positions[tri[0].v]
+					p1 := positions[tri[1].v]
+					p2 := positions[tri[2].v]
+					faceNormal = p1.Sub(p0).Cross(p2.Sub(p0)).Normalize()
+				}
+
+				for _, fIdx := range tri {
+					pos := positions[fIdx.v]
+					norm := faceNormal
+					if !needNormal && fIdx.vn >= 0 && fIdx.vn < len(normals) {
+						norm = normals[fIdx.vn].Normalize()
+					}
+					color := currentColor
+					vertices = append(vertices,
+						pos.X(), pos.Y(), pos.Z(),
+						norm.X(), norm.Y(), norm.Z(),
+						color.X(), color.Y(), color.Z(),
+					)
+				}
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(vertices) == 0 {
+		return nil, fmt.Errorf("no geometry found in %s", path)
+	}
+
+	return vertices, nil
+}
+
 type textRenderer struct {
 	program        uint32
 	vao            uint32
@@ -628,6 +857,16 @@ func main() {
 	}
 	defer gl.DeleteProgram(program)
 
+	meshVertices := pyramidVertices
+	const treeObjPath = "models/low_poly_tree/Lowpoly_tree_sample.obj"
+	if loaded, err := loadOBJ(treeObjPath); err != nil {
+		log.Printf("failed to load %s: %v", treeObjPath, err)
+	} else {
+		meshVertices = loaded
+		log.Printf("loaded %s with %d vertices", treeObjPath, len(meshVertices)/9)
+	}
+	vertexCount := int32(len(meshVertices) / 9)
+
 	var vao uint32
 	gl.GenVertexArrays(1, &vao)
 	gl.BindVertexArray(vao)
@@ -636,7 +875,7 @@ func main() {
 	var vbo uint32
 	gl.GenBuffers(1, &vbo)
 	gl.BindBuffer(gl.ARRAY_BUFFER, vbo)
-	gl.BufferData(gl.ARRAY_BUFFER, len(pyramidVertices)*4, gl.Ptr(pyramidVertices), gl.STATIC_DRAW)
+	gl.BufferData(gl.ARRAY_BUFFER, len(meshVertices)*4, gl.Ptr(meshVertices), gl.STATIC_DRAW)
 	defer gl.DeleteBuffers(1, &vbo)
 
 	gl.EnableVertexAttribArray(0)
@@ -693,6 +932,7 @@ func main() {
 	lastX := float64(windowWidth) / 2.0
 	lastY := float64(windowHeight) / 2.0
 	firstMouse := true
+ 	cursorCaptured := true
 
 	window.SetCursorPosCallback(func(_ *glfw.Window, xpos, ypos float64) {
 		if firstMouse {
@@ -712,6 +952,18 @@ func main() {
 
 	window.SetScrollCallback(func(_ *glfw.Window, _, yoff float64) {
 		cam.processScroll(float32(yoff))
+	})
+
+	window.SetMouseButtonCallback(func(w *glfw.Window, button glfw.MouseButton, action glfw.Action, _ glfw.ModifierKey) {
+		if button == glfw.MouseButtonRight && action == glfw.Press {
+			cursorCaptured = !cursorCaptured
+			if cursorCaptured {
+				firstMouse = true
+				w.SetInputMode(glfw.CursorMode, glfw.CursorDisabled)
+			} else {
+				w.SetInputMode(glfw.CursorMode, glfw.CursorNormal)
+			}
+		}
 	})
 
 	fpsOverlay, err := newTextRenderer()
@@ -808,7 +1060,7 @@ func main() {
 		gl.ClearColor(0.05, 0.05, 0.08, 1.0)
 		gl.Clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
 		gl.BindVertexArray(vao)
-		gl.DrawArrays(gl.TRIANGLES, 0, int32(len(pyramidVertices)/9))
+		gl.DrawArrays(gl.TRIANGLES, 0, vertexCount)
 		gl.BindVertexArray(0)
 
 		postFX.Unbind(framebufferWidth, framebufferHeight)
