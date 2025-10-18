@@ -37,6 +37,8 @@ const (
 	minimapMargin     = 16
 	minimapHeight     = 25.0
 	minimapRange      = 15.0
+	consoleMaxLog     = 20
+	consoleFontScale  = 1.0
 )
 
 var (
@@ -439,6 +441,103 @@ func (pp *postProcessor) Destroy() {
 	}
 }
 
+type console struct {
+	logLines     []string
+	input        []rune
+	isOpen       bool
+	textRenderer *textRenderer
+}
+
+func newConsole(tr *textRenderer) *console {
+	return &console{
+		textRenderer: tr,
+	}
+}
+
+func (c *console) toggle() {
+	c.isOpen = !c.isOpen
+	if c.isOpen {
+		c.logLines = append(c.logLines, ">")
+		if len(c.logLines) > consoleMaxLog {
+			c.logLines = c.logLines[len(c.logLines)-consoleMaxLog:]
+		}
+	}
+}
+
+func (c *console) appendLog(line string) {
+	c.logLines = append(c.logLines, line)
+	if len(c.logLines) > consoleMaxLog {
+		c.logLines = c.logLines[len(c.logLines)-consoleMaxLog:]
+	}
+}
+
+func (c *console) submit() {
+	command := strings.TrimSpace(string(c.input))
+	c.input = c.input[:0]
+	switch command {
+	case "":
+		c.appendLog(">")
+	case "help":
+		c.appendLog("Commands: help, cow")
+		c.appendLog(">")
+	case "cow":
+		c.appendLog("        ^__^")
+		c.appendLog("        (oo)\\_______")
+		c.appendLog("        (__)\\       )\\/\\")
+		c.appendLog("            ||----w |")
+		c.appendLog("            ||     ||")
+		c.appendLog(">")
+	default:
+		c.appendLog(fmt.Sprintf("Unknown command: %s", command))
+		c.appendLog(">")
+	}
+}
+
+func (c *console) handleRune(r rune) {
+	c.input = append(c.input, r)
+}
+
+func (c *console) backspace() {
+	if len(c.input) > 0 {
+		c.input = c.input[:len(c.input)-1]
+	}
+}
+
+func (c *console) render(width, height int) {
+	if !c.isOpen || c.textRenderer == nil {
+		return
+	}
+
+	lines := append([]string{}, c.logLines...)
+	current := ">" + string(c.input)
+	if len(lines) == 0 || lines[len(lines)-1] != ">" {
+		lines = append(lines, current)
+	} else {
+		lines[len(lines)-1] = current
+	}
+
+	content := strings.Join(lines, "\n")
+	if err := c.textRenderer.UpdateText(content); err != nil {
+		log.Printf("console text update failed: %v", err)
+		return
+	}
+
+	margin := float32(16.0)
+	boxHeight := float32(height) * 0.4
+	gl.Enable(gl.BLEND)
+	gl.BlendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+	gl.Disable(gl.DEPTH_TEST)
+
+	gl.Enable(gl.SCISSOR_TEST)
+	gl.Scissor(0, int32(height-int(boxHeight)-int(margin)), int32(width), int32(int(boxHeight)+int(margin)))
+	gl.ClearColor(0, 0, 0, 0.6)
+	gl.Clear(gl.COLOR_BUFFER_BIT)
+	gl.Disable(gl.SCISSOR_TEST)
+
+	marginPx := float32(16.0)
+	c.textRenderer.RenderAt(width, height, marginPx, marginPx)
+}
+
 func parseMTL(path string) (map[string]mgl32.Vec3, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -735,7 +834,7 @@ func (tr *textRenderer) UpdateText(content string) error {
 	return nil
 }
 
-func (tr *textRenderer) Render(viewportWidth, viewportHeight int) {
+func (tr *textRenderer) RenderAt(viewportWidth, viewportHeight int, topLeftX, topLeftY float32) {
 	if tr.texture == 0 || tr.width == 0 || tr.height == 0 || viewportWidth <= 0 || viewportHeight <= 0 {
 		return
 	}
@@ -744,10 +843,23 @@ func (tr *textRenderer) Render(viewportWidth, viewportHeight int) {
 	h := float32(viewportHeight)
 	textW := float32(tr.width)
 	textH := float32(tr.height)
-	margin := float32(textMargin)
 
-	x0 := w - textW - margin
-	y0 := h - textH - margin
+	x0 := topLeftX
+	if x0+textW > w {
+		x0 = w - textW
+	}
+	if x0 < 0 {
+		x0 = 0
+	}
+
+	top := topLeftY
+	if top < 0 {
+		top = 0
+	}
+	if top > h-textH {
+		top = h - textH
+	}
+	y0 := h - textH - top
 
 	vertices := [...]float32{
 		pixelToClip(x0, w), pixelToClip(y0, h), 0.0, 1.0,
@@ -942,6 +1054,14 @@ func main() {
 	}
 	defer postFX.Destroy()
 
+	consoleTextRenderer, err := newTextRenderer()
+	if err != nil {
+		log.Fatalf("failed to create console renderer: %v", err)
+	}
+	defer consoleTextRenderer.Destroy()
+	devConsole := newConsole(consoleTextRenderer)
+	devConsole.appendLog("Console ready. Press ` to toggle.")
+
 	window.SetFramebufferSizeCallback(func(w *glfw.Window, _, _ int) {
 		refreshViewport(w)
 		if err := postFX.Resize(framebufferWidth, framebufferHeight); err != nil {
@@ -956,6 +1076,9 @@ func main() {
 	cursorCaptured := true
 
 	window.SetCursorPosCallback(func(_ *glfw.Window, xpos, ypos float64) {
+		if devConsole.isOpen {
+			return
+		}
 		if !cursorCaptured {
 			return
 		}
@@ -979,6 +1102,9 @@ func main() {
 	})
 
 	window.SetMouseButtonCallback(func(w *glfw.Window, button glfw.MouseButton, action glfw.Action, _ glfw.ModifierKey) {
+		if devConsole.isOpen {
+			return
+		}
 		if button == glfw.MouseButtonRight && action == glfw.Press {
 			cursorCaptured = !cursorCaptured
 			if cursorCaptured {
@@ -986,6 +1112,47 @@ func main() {
 				w.SetInputMode(glfw.CursorMode, glfw.CursorDisabled)
 			} else {
 				w.SetInputMode(glfw.CursorMode, glfw.CursorNormal)
+			}
+		}
+	})
+
+	window.SetCharCallback(func(_ *glfw.Window, char rune) {
+		if !devConsole.isOpen {
+			return
+		}
+		if char >= 32 && char <= 126 {
+			devConsole.handleRune(char)
+		}
+	})
+
+	window.SetKeyCallback(func(w *glfw.Window, key glfw.Key, scancode int, action glfw.Action, mods glfw.ModifierKey) {
+		switch key {
+		case glfw.KeyGraveAccent:
+			if action == glfw.Press {
+				devConsole.toggle()
+				if devConsole.isOpen {
+					w.SetInputMode(glfw.CursorMode, glfw.CursorNormal)
+					cursorCaptured = false
+				} else {
+					w.SetInputMode(glfw.CursorMode, glfw.CursorDisabled)
+					cursorCaptured = true
+					firstMouse = true
+				}
+			}
+		case glfw.KeyBackspace:
+			if devConsole.isOpen && (action == glfw.Press || action == glfw.Repeat) {
+				devConsole.backspace()
+			}
+		case glfw.KeyEnter:
+			if devConsole.isOpen && action == glfw.Press {
+				devConsole.submit()
+			}
+		case glfw.KeyEscape:
+			if devConsole.isOpen && action == glfw.Press {
+				devConsole.isOpen = false
+				cursorCaptured = true
+				firstMouse = true
+				w.SetInputMode(glfw.CursorMode, glfw.CursorDisabled)
 			}
 		}
 	})
@@ -1150,7 +1317,16 @@ func main() {
 		gl.Disable(gl.DEPTH_TEST)
 		gl.Viewport(0, 0, int32(framebufferWidth), int32(framebufferHeight))
 
-		fpsOverlay.Render(framebufferWidth, framebufferHeight)
+		if devConsole.isOpen {
+			devConsole.render(framebufferWidth, framebufferHeight)
+		}
+
+		statsMargin := float32(textMargin)
+		statsX := float32(framebufferWidth) - float32(fpsOverlay.width) - statsMargin
+		if statsX < statsMargin {
+			statsX = statsMargin
+		}
+		fpsOverlay.RenderAt(framebufferWidth, framebufferHeight, statsX, statsMargin)
 
 		window.SwapBuffers()
 	}
