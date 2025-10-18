@@ -39,6 +39,7 @@ const (
 	minimapRange      = 15.0
 	consoleMaxLog     = 20
 	consoleFontScale  = 1.0
+	maxPointLights    = 4
 )
 
 var (
@@ -103,6 +104,13 @@ uniform vec3 uLightDir;
 uniform vec3 uLightColor;
 uniform vec3 uViewPos;
 
+#define MAX_POINT_LIGHTS 4
+uniform int uPointLightCount;
+uniform vec3 uPointLightPositions[MAX_POINT_LIGHTS];
+uniform vec3 uPointLightColors[MAX_POINT_LIGHTS];
+uniform float uPointLightIntensity[MAX_POINT_LIGHTS];
+uniform float uPointLightRadius[MAX_POINT_LIGHTS];
+
 out vec4 fragColor;
 
 void main() {
@@ -114,12 +122,26 @@ void main() {
 	vec3 halfwayDir = normalize(lightDir + viewDir);
 	float spec = pow(max(dot(norm, halfwayDir), 0.0), 32.0);
 
-	vec3 ambient = 0.2 * vColor;
+	vec3 ambient = 0.15 * vColor;
 	vec3 diffuse = diff * vColor * uLightColor;
-	vec3 specular = 0.3 * spec * uLightColor;
+	vec3 specular = 0.25 * spec * uLightColor;
+	vec3 color = ambient + diffuse + specular;
 
-	vec3 result = clamp(ambient + diffuse + specular, 0.0, 1.0);
-	fragColor = vec4(result, 1.0);
+	for (int i = 0; i < uPointLightCount; ++i) {
+		vec3 lightVec = uPointLightPositions[i] - vFragPos;
+		float distanceToLight = length(lightVec);
+		if (distanceToLight < uPointLightRadius[i]) {
+			vec3 pointDir = normalize(lightVec);
+			float attenuation = 1.0 - clamp(distanceToLight / uPointLightRadius[i], 0.0, 1.0);
+			float diffP = max(dot(norm, pointDir), 0.0);
+			vec3 halfPoint = normalize(pointDir + viewDir);
+			float specP = pow(max(dot(norm, halfPoint), 0.0), 48.0);
+			vec3 lightCol = uPointLightColors[i] * uPointLightIntensity[i];
+			color += (diffP * vColor + specP * vec3(0.7)) * lightCol * attenuation;
+		}
+	}
+
+	fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
 }
 ` + "\x00"
 
@@ -446,6 +468,13 @@ type console struct {
 	input        []rune
 	isOpen       bool
 	textRenderer *textRenderer
+}
+
+type pointLight struct {
+	position  mgl32.Vec3
+	color     mgl32.Vec3
+	intensity float32
+	radius    float32
 }
 
 func newConsole(tr *textRenderer) *console {
@@ -1042,11 +1071,27 @@ func main() {
 		}
 	}
 
+	pointLightCountLocation := gl.GetUniformLocation(program, gl.Str("uPointLightCount\x00"))
+	pointLightPositionsLocation := gl.GetUniformLocation(program, gl.Str("uPointLightPositions[0]\x00"))
+	pointLightColorsLocation := gl.GetUniformLocation(program, gl.Str("uPointLightColors[0]\x00"))
+	pointLightIntensityLocation := gl.GetUniformLocation(program, gl.Str("uPointLightIntensity[0]\x00"))
+	pointLightRadiusLocation := gl.GetUniformLocation(program, gl.Str("uPointLightRadius[0]\x00"))
+
+	if pointLightCountLocation < 0 || pointLightPositionsLocation < 0 || pointLightColorsLocation < 0 || pointLightIntensityLocation < 0 || pointLightRadiusLocation < 0 {
+		log.Fatalf("failed to get point light uniform locations")
+	}
+
 	lightDirection := mgl32.Vec3{0.3, 1.0, 0.6}.Normalize()
 	lightColor := mgl32.Vec3{1.0, 0.95, 0.85}
 	gl.UseProgram(program)
 	gl.Uniform3fv(lightDirLocation, 1, &lightDirection[0])
 	gl.Uniform3fv(lightColorLocation, 1, &lightColor[0])
+
+	pointLights := []pointLight{
+		{position: mgl32.Vec3{4, 3, 0}, color: mgl32.Vec3{1.0, 0.6, 0.3}, intensity: 1.1, radius: 10.0},
+		{position: mgl32.Vec3{-4, 2.5, -3}, color: mgl32.Vec3{0.3, 0.8, 1.0}, intensity: 0.9, radius: 12.0},
+		{position: mgl32.Vec3{0, 4, 4}, color: mgl32.Vec3{0.6, 1.0, 0.4}, intensity: 1.0, radius: 9.0},
+	}
 
 	postFX, err := newPostProcessor(framebufferWidth, framebufferHeight)
 	if err != nil {
@@ -1172,6 +1217,7 @@ func main() {
 	var rotation float32
 	const rotationSpeed = float32(math.Pi / 3) // radians per second
 	currentSpeed := float32(0)
+	totalRuntime := float32(0)
 
 	for !window.ShouldClose() {
 		glfw.PollEvents()
@@ -1181,6 +1227,20 @@ func main() {
 		deltaSeconds := float32(now.Sub(lastFrameTime).Seconds())
 		lastFrameTime = now
 		rotation += rotationSpeed * deltaSeconds
+		totalRuntime += deltaSeconds
+
+		activeLights := len(pointLights)
+		if activeLights > maxPointLights {
+			activeLights = maxPointLights
+		}
+		for i := 0; i < activeLights; i++ {
+			angle := totalRuntime*0.6 + float32(i)*2.0*float32(math.Pi)/float32(activeLights)
+			pointLights[i].position = mgl32.Vec3{
+				float32(math.Cos(float64(angle))) * 6.0,
+				2.5 + float32(math.Sin(float64(angle*0.7)))*1.5,
+				float32(math.Sin(float64(angle))) * 6.0,
+			}
+		}
 		prevCamPos := cam.position
 
 		if window.GetKey(glfw.KeyEscape) == glfw.Press {
@@ -1220,6 +1280,27 @@ func main() {
 			currentSpeed = displacement.Len() / deltaSeconds
 		}
 
+		positionsData := make([]float32, maxPointLights*3)
+		colorsData := make([]float32, maxPointLights*3)
+		intensityData := make([]float32, maxPointLights)
+		radiusData := make([]float32, maxPointLights)
+		for i := 0; i < maxPointLights; i++ {
+			if i < len(pointLights) {
+				pl := pointLights[i]
+				positionsData[i*3+0] = pl.position.X()
+				positionsData[i*3+1] = pl.position.Y()
+				positionsData[i*3+2] = pl.position.Z()
+				colorsData[i*3+0] = pl.color.X()
+				colorsData[i*3+1] = pl.color.Y()
+				colorsData[i*3+2] = pl.color.Z()
+				intensityData[i] = pl.intensity
+				radiusData[i] = pl.radius
+			} else {
+				intensityData[i] = 0
+				radiusData[i] = 1
+			}
+		}
+
 		if framebufferWidth == 0 {
 			framebufferWidth = 1
 		}
@@ -1235,6 +1316,11 @@ func main() {
 		normalMatrix := model.Mat3().Inv().Transpose()
 
 		gl.UseProgram(program)
+		gl.Uniform1i(pointLightCountLocation, int32(activeLights))
+		gl.Uniform3fv(pointLightPositionsLocation, int32(maxPointLights), &positionsData[0])
+		gl.Uniform3fv(pointLightColorsLocation, int32(maxPointLights), &colorsData[0])
+		gl.Uniform1fv(pointLightIntensityLocation, int32(maxPointLights), &intensityData[0])
+		gl.Uniform1fv(pointLightRadiusLocation, int32(maxPointLights), &radiusData[0])
 		gl.UniformMatrix4fv(modelLocation, 1, false, &model[0])
 		gl.UniformMatrix4fv(viewLocation, 1, false, &view[0])
 		gl.UniformMatrix4fv(projectionLocation, 1, false, &projection[0])
