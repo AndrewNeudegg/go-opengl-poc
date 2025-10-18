@@ -33,6 +33,10 @@ const (
 	scrollSensitivity = 1.5
 	minFOV            = 15.0
 	maxFOV            = 75.0
+	minimapSize       = 180
+	minimapMargin     = 16
+	minimapHeight     = 25.0
+	minimapRange      = 15.0
 )
 
 var (
@@ -792,15 +796,26 @@ func rasterizeText(content string) (*image.RGBA, int, int) {
 		Face: face,
 	}
 
-	advance := drawer.MeasureString(content)
-	width := advance.Round()
-	if width <= 0 {
-		width = 1
+	lines := strings.Split(content, "\n")
+	lineHeight := (metrics.Ascent + metrics.Descent).Ceil()
+	if lineHeight <= 0 {
+		lineHeight = int(face.Height)
+		if lineHeight <= 0 {
+			lineHeight = 14
+		}
 	}
 
-	height := (metrics.Ascent + metrics.Descent).Ceil()
+	width := 1
+	for _, line := range lines {
+		advance := drawer.MeasureString(line)
+		if w := advance.Round(); w > width {
+			width = w
+		}
+	}
+
+	height := lineHeight * len(lines)
 	if height <= 0 {
-		height = 1
+		height = lineHeight
 	}
 
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
@@ -808,8 +823,14 @@ func rasterizeText(content string) (*image.RGBA, int, int) {
 
 	drawer.Dst = img
 	drawer.Src = image.NewUniform(color.RGBA{G: 255, A: 255})
-	drawer.Dot = fixed.P(0, metrics.Ascent.Ceil())
-	drawer.DrawString(content)
+	baseline := metrics.Ascent.Ceil()
+	if baseline <= 0 {
+		baseline = lineHeight
+	}
+	for i, line := range lines {
+		drawer.Dot = fixed.P(0, baseline+i*lineHeight)
+		drawer.DrawString(line)
+	}
 
 	return img, width, height
 }
@@ -983,6 +1004,7 @@ func main() {
 	lastFrameTime := time.Now()
 	var rotation float32
 	const rotationSpeed = float32(math.Pi / 3) // radians per second
+	currentSpeed := float32(0)
 
 	for !window.ShouldClose() {
 		glfw.PollEvents()
@@ -992,6 +1014,7 @@ func main() {
 		deltaSeconds := float32(now.Sub(lastFrameTime).Seconds())
 		lastFrameTime = now
 		rotation += rotationSpeed * deltaSeconds
+		prevCamPos := cam.position
 
 		if window.GetKey(glfw.KeyEscape) == glfw.Press {
 			window.SetShouldClose(true)
@@ -1025,6 +1048,10 @@ func main() {
 			moveDir = moveDir.Normalize()
 			cam.position = cam.position.Add(moveDir.Mul(speed * deltaSeconds))
 		}
+		displacement := cam.position.Sub(prevCamPos)
+		if deltaSeconds > 0 {
+			currentSpeed = displacement.Len() / deltaSeconds
+		}
 
 		if framebufferWidth == 0 {
 			framebufferWidth = 1
@@ -1052,8 +1079,15 @@ func main() {
 			fps := float64(frameCount) / elapsed.Seconds()
 			frameCount = 0
 			lastFPSUpdate = now
-			if err := fpsOverlay.UpdateText(fmt.Sprintf("FPS: %.1f", fps)); err != nil {
-				log.Printf("failed to update fps text: %v", err)
+			statsText := fmt.Sprintf(
+				"FPS: %.1f\nSpeed: %.2f u/s\nYaw: %.1f deg Pitch: %.1f deg",
+				fps,
+				float64(currentSpeed),
+				float64(cam.yaw),
+				float64(cam.pitch),
+			)
+			if err := fpsOverlay.UpdateText(statsText); err != nil {
+				log.Printf("failed to update stats text: %v", err)
 			}
 		}
 
@@ -1069,6 +1103,52 @@ func main() {
 		postFX.Unbind(framebufferWidth, framebufferHeight)
 		gl.Disable(gl.DEPTH_TEST)
 		postFX.Render(framebufferWidth, framebufferHeight)
+
+		minimapX := framebufferWidth - minimapSize - minimapMargin
+		if minimapX < minimapMargin {
+			minimapX = minimapMargin
+		}
+		minimapY := minimapMargin
+		gl.Enable(gl.SCISSOR_TEST)
+		gl.Scissor(int32(minimapX), int32(minimapY), int32(minimapSize), int32(minimapSize))
+		gl.ClearColor(0.08, 0.12, 0.08, 1.0)
+		gl.Clear(gl.COLOR_BUFFER_BIT)
+		gl.Disable(gl.SCISSOR_TEST)
+
+		gl.Enable(gl.DEPTH_TEST)
+		gl.Viewport(int32(minimapX), int32(minimapY), int32(minimapSize), int32(minimapSize))
+
+		topHeight := float32(minimapHeight)
+		topPos := cam.position.Add(mgl32.Vec3{0, topHeight, 0})
+		flatForward := mgl32.Vec3{cam.front.X(), 0, cam.front.Z()}
+		if flatForward.Len() < 0.0001 {
+			flatForward = mgl32.Vec3{0, 0, -1}
+		}
+		upMini := flatForward.Normalize()
+		projectionMini := mgl32.Ortho(
+			float32(-minimapRange),
+			float32(minimapRange),
+			float32(-minimapRange),
+			float32(minimapRange),
+			0.1,
+			100.0,
+		)
+		viewMini := mgl32.LookAtV(topPos, cam.position, upMini)
+
+		gl.UseProgram(program)
+		gl.UniformMatrix4fv(modelLocation, 1, false, &model[0])
+		gl.UniformMatrix4fv(viewLocation, 1, false, &viewMini[0])
+		gl.UniformMatrix4fv(projectionLocation, 1, false, &projectionMini[0])
+		gl.UniformMatrix3fv(normalMatrixLocation, 1, false, &normalMatrix[0])
+		gl.Uniform3fv(viewPosLocation, 1, &topPos[0])
+
+		gl.BindVertexArray(vao)
+		gl.Clear(gl.DEPTH_BUFFER_BIT)
+		gl.DrawArrays(gl.TRIANGLES, 0, vertexCount)
+		gl.BindVertexArray(0)
+
+		gl.Disable(gl.DEPTH_TEST)
+		gl.Viewport(0, 0, int32(framebufferWidth), int32(framebufferHeight))
 
 		fpsOverlay.Render(framebufferWidth, framebufferHeight)
 
